@@ -1,5 +1,6 @@
 """Leader-directed, bounded team collaboration with independent acceptance."""
 import copy
+import inspect
 import json
 import re
 import time
@@ -8,7 +9,103 @@ from pathlib import Path
 from .worker import Worker
 from .verification import Checks
 from .continuity import RECEIPT_INSTRUCTION, read_receipt, workspace_stamp
+from .handoff import (FENCE, INSTRUCTION as HANDOFF_INSTRUCTION, admission as handoff_admission,
+                      binding_note, canonical, consume as consume_handoff, is_bound,
+                      local_gate_allowed, strip_block)
 from .protocol import simulated_tool_markup
+
+
+def _verdict_from_terminal(terminal, marker, bold_blocked=False):
+    """Map one terminal line to PASS/BLOCKED without ever inferring success.
+
+    ``bold_blocked`` additionally accepts exactly one fully-wrapped Markdown bold
+    BLOCKED line (``**ROUTER_REVIEW: BLOCKED**``). PASS stays bare-only; quoted,
+    prose-embedded or differently-wrapped markers are not verdicts."""
+    if terminal == marker + ': PASS':
+        return 'PASS'
+    if terminal == marker + ': BLOCKED':
+        return 'BLOCKED'
+    if bold_blocked and terminal == '**' + marker + ': BLOCKED**':
+        return 'BLOCKED'
+    return None
+
+
+# Required evidence for an MR review is the full ai-native-mr-audit skill, not
+# just scripts/mr_audit.py: target/base, own commits, conflict+behind, pairwise
+# collision matrix, pipeline SHA/state, duplicate/zombie clues, and the four
+# report sections. The executor performs it once; reviewer/tester consume and
+# validate that evidence instead of re-running the same full test suite.
+MR_AUDIT_CONTRACT = {
+    'developer': (
+        'MR-AUDIT EXECUTOR CONTRACT: Read the full ai-native-mr-audit SKILL.md and its '
+        'required references before acting; scripts/mr_audit.py is only one step. Perform '
+        'the skill\'s read-only inventory exactly once and persist evidence: target branch '
+        'vs implementation.base_branch, own commits via baseline..source (API fallback '
+        'filtered by baseline ancestry), merge-tree conflict plus behind count, pairwise '
+        'collision matrix, pipeline SHA/status, duplicate-fix/rN/zombie candidates, and API '
+        'state. Run the actual project quality/test command required by SKILL L112 '
+        '(commands.test/quality_gate, e.g. the configured ci_gate) once, and record the raw '
+        'command, output and exit code bound to this MR head SHA. Never run an autorun or '
+        'any command with remote write effects; audit only. Apply the manual-judgment SOP '
+        '(SKILL L108-115) for duplicate fixes, rN, conflict resolution, red pipeline and '
+        'handoff. Write mr_audit.json and cite its path, evidence time, baseline SHA, '
+        'pipeline SHA, the raw quality-gate command and exit code. Report the four skill '
+        'sections (no-issue MRs, problem items with payloads, matrix/zombies, actions/results).'),
+    'reviewer': (
+        'MR-AUDIT REVIEWER CONTRACT: Consume the executor\'s recorded evidence; do NOT '
+        're-run the full audit or the full test suite. Read-only spot-checks are allowed '
+        'only for a specific claimed fact. Verify every mandatory skill check appears once '
+        'with credible evidence, including the L112 quality-gate raw command/exit code '
+        'bound to the MR head SHA and any manual-judgment conclusion, that the four report '
+        'sections are present, and that the PASS/BLOCKED verdict matches the evidence. '
+        'Classify a real business failure as 需要作者处理; technical/environment faults and '
+        'items needing human judgment are not the author\'s problem. Missing or untrusted '
+        'evidence is BLOCKED; never invent results or substitute a fresh full run.'),
+    'tester': (
+        'MR-AUDIT TESTER CONTRACT: First validate the executor\'s raw evidence (command, '
+        'exit code, output, MR head SHA). Run only verification the skill still requires '
+        'or that is genuinely missing; do NOT unconditionally re-run the same full suite. '
+        'If evidence is sufficient, confirm it without re-execution and say so. If it is '
+        'missing or stale for this head SHA, run the narrowest required command and record '
+        'command/output/exit code. PASS requires actual passing evidence; no fabricated '
+        'results, and technical/environment failures are not author defects.'),
+}
+
+
+def _handoff_report(view):
+    """Router-written sections for a validated handoff: author actions, platform
+    blockers, human decisions and the raw exit codes never share a section."""
+    def section(title, items, numbered=False):
+        if not items:
+            return []
+        return ['## ' + title] + [
+            (('%d. ' % (i + 1)) if numbered else '- ') + x for i, x in enumerate(items[:8])] + ['']
+    lines = section('需作者处理（BLOCKED 硬因）', view['author_items'], numbered=True)
+    lines += section('证据缺口（技术阻塞，不归作者）', view['technical_items'])
+    lines += section('需人工判断（非作者问题）', view['manual_items'])
+    evidence = ['- %s：%s → exit %s（sha %s）' % (
+        c['name'], c['command'] or '未记录命令',
+        '未执行' if c['exit_code'] is None else c['exit_code'],
+        (c['sha'] or (view.get('mr') or {}).get('head_sha', ''))[:12])
+        for c in view['checks'][:12]]
+    if evidence:
+        lines += ['## 适用检查执行证据（原始退出码）'] + evidence + ['']
+    ci = view.get('ci') or {}
+    lines += ['CI 状态：%s（pipeline %s／属项目 %s／sha %s）' % (
+        ci.get('state'), ci.get('pipeline_id'), ci.get('project_id'),
+        str(ci.get('sha') or '')[:12]), '']
+    return '\n'.join(lines)[:3600]
+
+
+def _handoff_rejection(view, problem):
+    """Fail-closed report naming what the Router refused to trust. Platform-owned
+    by definition, so it is written as an evidence gap and carries no PASS."""
+    codes = [str(x)[:120] for x in (view.get('errors') or []) + (view.get('pass_errors') or [])]
+    lines = ['## 证据缺口（技术阻塞，不归作者）', '- 角色交接产物不可信：' + (problem or 'untrusted')]
+    lines += ['- ' + c for c in codes[:8]] or ['- 交接产物无法读取']
+    lines += ['', 'Router 未采信任何通过结论，未产生合并意图。']
+    return '\n'.join(lines)[:2000]
+
 
 
 class TeamWorker:
@@ -40,6 +137,8 @@ class TeamWorker:
         self.leader_start_stamp = None
         self.started = None
         self.protected_stamp = None
+        self.handoff_rejected = False
+        self.local_gate = None
 
     def _event(self, kind, detail):
         try:
@@ -109,6 +208,8 @@ class TeamWorker:
                             'Produce a fresh plain-text response. For lead-plan the final line must be exactly '
                             'ROUTER_LEAD: PLAN. For lead-triage it must be ROUTER_LEAD: REWORK or ROUTER_LEAD: STOP. '
                             'If essential user input is missing, use only the prescribed needs_input receipt.')
+        if self.task['project'].get('mr_review') and role in MR_AUDIT_CONTRACT:
+            instruction += '\n' + MR_AUDIT_CONTRACT[role]
         slot = 'leader' if role.startswith('lead-') else role
         profile = self.task['project'].get('agent_profiles',{}).get(slot)
         if profile:
@@ -140,6 +241,13 @@ class TeamWorker:
                             'failure stops this task; no further automatic retry is available.')
         if role in ('reviewer','tester') or readonly_developer:
             instruction += '\nThis phase is read-only: do not mutate project files. Check path existence before listing optional directories. Treat expected missing paths explicitly; do not run failing probes blindly. Report genuine failures honestly.'
+        if role in ('reviewer', 'tester'):
+            instruction += '\n' + HANDOFF_INSTRUCTION
+            mr_bound = self.task['project'].get('mr_review') or {}
+            if is_bound(mr_bound):
+                instruction += '\n' + binding_note(
+                    self.task.get('id'), self.task.get('attempt'), mr_bound,
+                    self.run_dir / ('handoff-%s-%s.json' % (self.sequence, role)))
         task = copy.deepcopy(self.task)
         task.pop('acceptance', None)
         task['allow_native_teams'] = False
@@ -181,6 +289,8 @@ class TeamWorker:
         self._write('receipt.json', {'task_id':self.task.get('id'),'attempt':self.task.get('attempt'), 'status':status, 'stage_index':self.index, 'verification':'independent_file_checks_only' if status=='succeeded' else 'not_verified', 'evidence':str(self.run_dir.resolve())})
         self.result = {'status': status, 'summary': summary, 'evidence': str(self.run_dir.resolve()), 'roles': self.reports,
                        'rework_rounds': self.round, 'clean_retries': self.clean_retries,
+                       'handoff_rejected': self.handoff_rejected,
+                       'local_gate': self.local_gate,
                        'leader_protocol_retries': self.leader_protocol_retries}
         self._write('result.json', self.result)
         self._event('finished', self.result)
@@ -237,13 +347,70 @@ class TeamWorker:
             if problem:
                 result = {**result, 'status':'failed', 'failure_kind':problem}
             marker = 'ROUTER_REVIEW' if role == 'reviewer' else 'ROUTER_TEST'
-            verdict = terminal.removeprefix(marker+': ') if not problem and role in ('reviewer','tester') and terminal in (marker+': PASS',marker+': BLOCKED') else None
+            bold_blocked = role == 'reviewer' and bool(self.task['project'].get('mr_review'))
+            marker_verdict = None
+            if not problem and role in ('reviewer', 'tester'):
+                body = strip_block(raw) if FENCE in raw else raw
+                line = body.strip().splitlines()[-1] if body.strip() else ''
+                marker_verdict = _verdict_from_terminal(line, marker, bold_blocked=bold_blocked)
+            handoff = None
+            if role in ('reviewer', 'tester'):
+                mr_bound = self.task['project'].get('mr_review') or {}
+                handoff = consume_handoff(
+                    # Display truncation must not decide what the Router can read:
+                    # validate the collected block region, falling back to the tail.
+                    getattr(self.child, 'handoff_text', None) or raw,
+                    task_id=self.task.get('id'), attempt=self.task.get('attempt'),
+                    mr=mr_bound,
+                    # A question receipt carries no verdict to launder, so the block
+                    # stays optional there; every other bound verdict must be machine-made.
+                    required=is_bound(mr_bound) and receipt is None,
+                    # Standing ruling scope comes off the Router's own binding, so a
+                    # reviewer can never widen the substitution to another app itself.
+                    local_gate_allowed=local_gate_allowed(mr_bound))
+                if not problem and (handoff['present'] or handoff['errors']):
+                    bound = handoff['payload'] or {}
+                    self._write('handoff-' + str(self.sequence) + '-' + role + '.json',
+                                {'present': handoff['present'],
+                                 'trusted': handoff['valid'], 'verdict': handoff['verdict'],
+                                 'errors': handoff['errors'], 'pass_errors': handoff['pass_errors'],
+                                 'mr': bound.get('mr'), 'attempt': bound.get('attempt'),
+                                 'task_id': bound.get('task_id'), 'checks': bound.get('checks'),
+                                 'ci': bound.get('ci'), 'payload': bound})
+                    if not handoff['present']:
+                        problem = 'role_handoff_missing'
+                    elif not handoff['valid']:
+                        problem = 'untrusted_role_handoff'
+                    elif handoff['verdict'] is None:
+                        problem = 'unevidenced_pass_claim'
+                    elif marker_verdict is not None and marker_verdict != handoff['verdict']:
+                        problem = 'role_handoff_marker_conflict'
+            if problem:
+                result = {**result, 'status':'failed', 'failure_kind':problem}
+            verdict = ((handoff['verdict'] if handoff and handoff['present'] else marker_verdict)
+                       if not problem else None)
             record = {'role': role, **result, 'round': self.round, 'sequence': self.sequence, 'verdict': verdict}
+            if role == 'reviewer' and handoff and handoff.get('local_gate_ok'):
+                self.local_gate = handoff_admission(handoff)
+            if handoff and (handoff['present'] or handoff['errors']):
+                record['handoff'] = {
+                    'version': 1, 'trusted': handoff['valid'], 'verdict': handoff['verdict'],
+                    'errors': handoff['errors'][:8], 'pass_errors': handoff['pass_errors'][:8],
+                    'author_count': len(handoff['author_items']),
+                    'technical_count': len(handoff['technical_items']),
+                    'manual_count': len(handoff['manual_items']),
+                    'checks': [{'name': c['name'], 'exit_code': c['exit_code']}
+                               for c in handoff['checks'][:12]]}
             self.reports.append(record)
             self._write('role-reports.json', self.reports)
             self._event('role_finished', record)
             if verdict:
                 self._event('role_verdict', {'role':role,'verdict':verdict,'round':self.round,'sequence':self.sequence})
+            if problem in ('role_handoff_missing', 'untrusted_role_handoff',
+                           'unevidenced_pass_claim', 'role_handoff_marker_conflict'):
+                self.handoff_rejected = True
+                return self._finish('failed', role + ' 交接产物未通过 Router 校验，未采信任何结论。\n'
+                                    + _handoff_rejection(handoff or {}, problem))
             if problem in ('simulated_tool_markup','invalid_leader_decision','invalid_question_receipt'):
                 if self._retry_leader_protocol(role, result, problem):
                     return self.result
@@ -272,6 +439,15 @@ class TeamWorker:
                     return self.result
                 return self._finish(result['status'] if not errors else 'failed', role + ': ' + result.get('summary', 'Role failed'))
             raw = getattr(self.child, 'result_summary', None) or result.get('summary', '')
+            if receipt and self.task['project'].get('mr_review'):
+                # Use explicit protocol/evidence, never guess policy from question wording.
+                if receipt.get('input_kind') == 'confirmation':
+                    return self._finish('failed', role + ': read-only MR review cannot request expanded execution authority; report the blocker under existing policy.')
+                if handoff and handoff['present'] and handoff['valid'] and handoff['verdict'] is not None:
+                    if handoff['verdict'] == 'BLOCKED':
+                        return self._finish('failed', role + ' 评审阻塞。\n' + _handoff_report(handoff) + '\n' + canonical(handoff['payload']))
+                    self.handoff_rejected = True
+                    return self._finish('failed', role + ': a terminal review verdict conflicts with needs_input; no completion accepted.')
             if receipt:
                 self._write('waiting-role-'+str(self.sequence)+'.json',record)
                 self.reports.pop()
@@ -307,10 +483,14 @@ class TeamWorker:
                 self._start_role()
                 return self.result
             if role in ('reviewer', 'tester'):
-                marker = 'ROUTER_REVIEW' if role == 'reviewer' else 'ROUTER_TEST'
-                raw = getattr(self.child, 'result_summary', None) or result.get('summary', '')
-                terminal = raw.strip().splitlines()[-1] if raw.strip() else ''
-                if terminal == marker + ': BLOCKED' and self.round < 2:
+                terminal_verdict = verdict
+                if terminal_verdict == 'BLOCKED' and self.task['project'].get('mr_review'):
+                    report = raw
+                    if handoff and handoff['present'] and handoff['valid']:
+                        report = (_handoff_report(handoff)
+                                  + marker + ': BLOCKED\n' + canonical(handoff['payload']))
+                    return self._finish('failed', role + ' 评审阻塞。\n' + report)
+                if terminal_verdict == 'BLOCKED' and self.round < 2:
                     if self.protocol==2:
                         self._event('leader_requested',{'role':role,'round':self.round,'sequence':self.sequence})
                         self.index=5
@@ -321,7 +501,7 @@ class TeamWorker:
                     self.index = 0
                     self._start_role()
                     return self.result
-                if terminal != marker + ': PASS':
+                if terminal_verdict != 'PASS':
                     status = 'failed'
                     return self._finish(status, role + ' did not provide a passing terminal verdict.\n' + result.get('summary', ''))
             if role == 'developer':
@@ -352,10 +532,19 @@ class TeamWorker:
                 self.child.stop('team supervisor failure')
             return self._finish('failed', 'Team supervisor failed: ' + str(exc))
 
-    def stop(self, reason):
+    def stop(self, reason, deadline=None):
         if self.result is not None:
             return
         if self.child:
-            self.child.stop(reason)
+            # The child may be any worker-shaped double; only hand out a deadline
+            # to one that can honour it.
+            try:
+                bounded = 'deadline' in inspect.signature(self.child.stop).parameters
+            except (TypeError, ValueError):
+                bounded = False
+            if deadline is not None and bounded:
+                self.child.stop(reason, deadline=deadline)
+            else:
+                self.child.stop(reason)
         if self.run_dir.exists():
             self._finish('timed_out' if 'timeout' in reason else 'interrupted', reason)

@@ -19,7 +19,8 @@ ACTIVITY_KINDS = {
     'leader_decision', 'leader_requested', 'answer_recorded', 'finished', 'failed', 'timed_out', 'interrupted',
 }
 STATUSES = {'started','returned','error','running','succeeded','reported_unverified',
-            'failed','timed_out','interrupted','waiting_input','queued','PASS','BLOCKED','PLAN','REWORK','STOP'}
+            'failed','timed_out','interrupted','waiting_input','queued','review_blocked',
+            'cleanup_unproven','PASS','BLOCKED','PLAN','REWORK','STOP'}
 
 
 def label(value):

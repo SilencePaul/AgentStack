@@ -142,6 +142,9 @@ def server(address, webhook):
         def log_message(self,*args):pass
         def do_POST(self):
             try:
+                allowed = getattr(webhook, 'allowed_sources', None)
+                if allowed is not None and self.client_address[0] not in allowed:
+                    raise PermissionError('Source address not allowed')
                 match=re.fullmatch(r'/hooks/gitlab/([A-Za-z0-9_-]+)',self.path)
                 if not match:raise ValueError('Unknown endpoint')
                 size=int(self.headers.get('Content-Length','0'))

@@ -168,9 +168,15 @@ class WorkbenchTests(unittest.TestCase):
             def __init__(self, command, task, path, event):
                 self.task = task
                 self.stopped = False
+                self.result = None
             def start(self): pass
             def poll(self): return None
-            def stop(self, reason): self.stopped = True
+            def stop(self, reason):
+                self.stopped = True
+                # The scheduler may only finish 'cancelled' from cleanup evidence, so the
+                # double supplies the same receipt shape as the isolated workers.
+                self.result = {'status': 'cancelled', 'summary': reason,
+                               'cleanup_confirmed': True, 'execution_id': self.task['id']}
         a = self.store.submit('app','a')
         b = self.store.submit('app','b')
         scheduler = Scheduler(self.store,[],self.root/'runtime'/'runs',2,Worker)

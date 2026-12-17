@@ -8,6 +8,7 @@ import time
 import uuid
 from pathlib import Path
 from .worker import clean_environment
+from .model_policy import for_role
 from .process_tree import ProcessTree
 from .verification import Checks
 
@@ -76,8 +77,8 @@ def _run(args, *, prompt, env, directory, timeout, cancel_event=None):
 
 
 class Planner:
-    def __init__(self, command, runtime, model='Qwen3.8-Flash', *, runner=None, timeout=120, cancel_event=None):
-        self.command, self.runtime, self.model = list(command), Path(runtime), model
+    def __init__(self, command, runtime, model=None, *, runner=None, timeout=120, cancel_event=None):
+        self.command, self.runtime, self.model = list(command), Path(runtime), model or for_role('planner')
         self.runner = runner or _run
         self.timeout = timeout
         self.cancel_event = cancel_event

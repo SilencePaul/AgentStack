@@ -14,7 +14,7 @@ def apply(store, config, config_path):
         return
     mm = config["mm"]
     if mm["bot_id"] != settings["bot_id"]:
-        raise ValueError("Pilot preset requires the existing ag_liuym55 credentials")
+        raise ValueError("Pilot preset requires the existing ag_user001 credentials")
     channel = settings["channel"]
     channels = list(mm["channels"])
     matches = [i for i, value in enumerate(channels)

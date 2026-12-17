@@ -111,14 +111,22 @@ class WorkerTests(unittest.TestCase):
             self.assertIn('missing.txt',report)
             self.assertIn('> All done!',report)
 
-    def test_native_async_never_success(self):
-        result,_=self.run_worker('import json\nprint(json.dumps({"type":"system","subtype":"task_started"}))\nprint(json.dumps({"type":"result","result":"Waiting for developer"}))')
-        self.assertEqual(result['status'],'failed')
-        self.assertIn('INCOMPLETE',result['summary'])
+    def test_backgrounded_bash_is_not_native_async(self):
+        # run_in_background Bash emits task_started / background_tasks_changed. These
+        # are NOT team execution: a heavy read-only MR review legitimately backgrounds a
+        # ~15min pytest and must not be hard-failed for it (regression for the seed-drain
+        # migration's real-merge blocker).
+        result,_=self.run_worker('import json\nprint(json.dumps({"type":"system","subtype":"task_started"}))\nprint(json.dumps({"type":"system","subtype":"background_tasks_changed"}))\nprint(json.dumps({"type":"result","result":"suite done"}))')
+        self.assertNotEqual(result['status'],'failed')
+        self.assertNotIn('INCOMPLETE',result['summary'])
 
     def test_agent_tool_never_success(self):
-        result,_=self.run_worker('import json\nprint(json.dumps({"type":"assistant","message":{"content":[{"type":"tool_use","name":"Agent"}]}}))')
-        self.assertEqual(result['status'],'failed')
+        # Genuine sub-agent / team spawn (Agent / TeamCreate / Task tool_use) is still
+        # the one thing a headless worker cannot independently prove completed.
+        for name in ('Agent','TeamCreate','Task'):
+            result,_=self.run_worker('import json\nprint(json.dumps({"type":"assistant","message":{"content":[{"type":"tool_use","name":"%s"}]}}))'%name)
+            self.assertEqual(result['status'],'failed', name)
+            self.assertIn('INCOMPLETE',result['summary'], name)
 
     def test_supervisor_reports_not_parsed_as_acceptance(self):
         with tempfile.TemporaryDirectory() as folder:

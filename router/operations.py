@@ -12,6 +12,7 @@ import uuid
 
 from .cli import service_lock, deliver_pending
 from .diagnostics import DiagnosticRouter, is_diagnostic_query
+from .model_policy import for_role
 from .service import Scheduler, Router
 from .store import Store
 
@@ -220,7 +221,7 @@ def main():
         if existing and Path(existing['path']).resolve() != maintenance:
             raise ValueError('Existing maintenance queue belongs to a different checkout')
         if not existing:
-            store.add_project('agentstack-maintenance', maintenance, model=config.get('maintenance_model','Auto'),
+            store.add_project('agentstack-maintenance', maintenance, model=config.get('maintenance_model') or for_role('maintenance'),
                               rules='Only maintain AgentStack in this checkout. Do not deploy, push, restart services, inspect credentials or access business repositories. Changes require tests and a diff report; operations commands control services separately.')
         store.update_project('agentstack-maintenance', agent_profiles=load_profiles(args.profiles))
         store.recover()
@@ -260,7 +261,7 @@ def main():
         mock_commands=MockCommands(store,mock,emit=emit_mock,check=mock_review.check,restart_receiver=listener.restart)
         mock_commands.recover()
         admin=TeamAdmin(store,business,args.projects_root,runtime/'profiles',
-                        ConfigurationPlanner(config['qoder_command'],runtime/'config-plans',config.get('maintenance_model','Auto'),stopping,skills),skills,mock=mock)
+                        ConfigurationPlanner(config['qoder_command'],runtime/'config-plans',config.get('maintenance_model') or for_role('admin'),stopping,skills),skills,mock=mock)
         # In-flight application is never replayed after a crash. Its partial
         # checkout/config stays available for inspection.
         with store.transaction():

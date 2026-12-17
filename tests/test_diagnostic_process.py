@@ -61,7 +61,7 @@ elif a[0]=='say':
                 messages.write_text(json.dumps([{'id':'query','channel_id':'c','user_id':'human','create_at':int(time.time()*1000),'message':'现在谁在干什么'}]))
                 wait_for(lambda:any(p['user_id']=='bot' for p in json.loads(messages.read_text())))
                 reply=next(p for p in json.loads(messages.read_text()) if p['user_id']=='bot')
-                self.assertIn('心跳过期',reply['message'])
+                self.assertIn('尚无心跳',reply['message'])  # New production entrypoint refuses an unmigrated host-only configuration.
                 self.assertIsNone(diag.poll())
                 from router.store import Store
                 work = Store(root/'work/router.sqlite3')

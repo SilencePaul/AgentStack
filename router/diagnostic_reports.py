@@ -8,9 +8,17 @@ MAX_REPORT = 48000
 LOG_BYTES = 128 * 1024
 
 
+# Absolute host paths are operator information: a business notice or an admin
+# alert must never publish where the Router's own runtime and workspaces live.
+HOST_PATH_RE = re.compile(
+    r'(?<![\w./-])(?:/(?:home|root|Users|var|opt|srv|mnt|data)/[^\s\'"`<>，。；）】]*'
+    r'|[A-Za-z]:\\[^\s\'"`<>，。；）】]*)')
+
+
 def redact(text):
-    """Redact common credential formats before clipping or pagination."""
+    """Redact credential formats and host paths before clipping or pagination."""
     text = str(text)
+    text = HOST_PATH_RE.sub('[REDACTED-PATH]', text)
     text = re.sub(r'(?i)(?:@all|@channel|@here)', '[mention removed]', text)
     text = re.sub(r'-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)', '[REDACTED KEY]', text)
     text = re.sub(r'(?i)\bBearer\s+[^\s"\'<>]+', 'Bearer [REDACTED]', text)

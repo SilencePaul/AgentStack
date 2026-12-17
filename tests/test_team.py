@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,9 +10,28 @@ class Child:
     def __init__(self,command,task,directory,event):
         self.task=task; self.directory=directory; self.stopped=False; self.__class__.instances.append(self)
     def start(self): self.directory.mkdir()
+    def _handoff(self, role):
+        """A bound run must produce the machine artifact the Router now demands."""
+        spec = self.task['project'].get('mr_review') or {}
+        head, iid = str(spec.get('head') or ''), spec.get('iid')
+        if not (role and len(head) == 40 and type(iid) is int and iid > 0):
+            return ''
+        data = {'version': 1, 'role': role, 'task_id': self.task.get('id') or 'a' * 32,
+                'attempt': self.task.get('attempt') or 1,
+                'mr': {'project_id': spec.get('project_id'), 'iid': iid, 'head_sha': head,
+                       'target': spec.get('target')},
+                'verdict': 'PASS', 'author_items': [], 'technical_blockers': [],
+                'manual_items': [],
+                'checks': [{'name': 'gate', 'applicable': True, 'command': 'gate',
+                            'exit_code': 0, 'evidence': 'gate.log', 'sha': head}],
+                'ci': {'state': 'success', 'sha': head, 'pipeline_id': 1,
+                       'project_id': spec.get('project_id')}}
+        return '\n```router-handoff\n' + json.dumps(data, ensure_ascii=False) + '\n```'
     def poll(self):
-        marker = '\nROUTER_REVIEW: PASS' if 'ROLE: reviewer' in self.task['goal'] else '\nROUTER_TEST: PASS' if 'ROLE: tester' in self.task['goal'] else ''
-        return {'status':self.status,'summary':'observed report'+marker,'evidence':str(self.directory)}
+        role = ('reviewer' if 'ROLE: reviewer' in self.task['goal']
+                else 'tester' if 'ROLE: tester' in self.task['goal'] else '')
+        marker = '\nROUTER_REVIEW: PASS' if role == 'reviewer' else '\nROUTER_TEST: PASS' if role == 'tester' else ''
+        return {'status':self.status,'summary':'observed report'+marker+self._handoff(role),'evidence':str(self.directory)}
     def stop(self,reason): self.stopped=True
 
 class Tests(unittest.TestCase):
@@ -41,6 +61,33 @@ class Tests(unittest.TestCase):
         Child.instances=[]; Child.status='reported_unverified'
     def tearDown(self):self.temp.cleanup()
     def worker(self):return TeamWorker(['fake'],self.task,self.root/'run',lambda *args:None,Child)
+    def test_mr_review_contract_splits_evidence_and_avoids_duplicate_runs(self):
+        from unittest.mock import patch
+        self.task['project']['mr_review']={'iid':1,'head':'a'*40,'target':'dev','merge_eligible':True}
+        w=self.worker()
+        with patch.object(w,'_snapshot',return_value={'git':{'sha256':'stable'},'files':{}}):
+            w.start()
+            executor=Child.instances[0].task['goal']
+            self.assertIn('MR-AUDIT EXECUTOR CONTRACT',executor)
+            self.assertIn('full ai-native-mr-audit SKILL.md',executor)
+            self.assertIn('pairwise collision matrix',executor)
+            self.assertIn('mr_audit.json',executor)
+            self.assertNotIn('do NOT',executor)
+            w.poll()
+            reviewer=Child.instances[1].task['goal']
+            self.assertIn('MR-AUDIT REVIEWER CONTRACT',reviewer)
+            self.assertIn('do NOT',reviewer)
+            self.assertIn('re-run the full audit or the full test suite',reviewer)
+            w.poll()
+            tester=Child.instances[2].task['goal']
+            self.assertIn('MR-AUDIT TESTER CONTRACT',tester)
+            self.assertIn('do NOT unconditionally re-run',tester)
+            self.assertIn('narrowest required command',tester)
+
+    def test_non_mr_tasks_do_not_get_mr_contract(self):
+        w=self.worker(); w.start()
+        self.assertNotIn('MR-AUDIT',Child.instances[0].task['goal'])
+
     def test_roles_do_not_claim_verified(self):
         w=self.worker();w.start()
         for _ in range(4): result=w.poll()
