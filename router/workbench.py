@@ -49,7 +49,7 @@ def events(store, tid, after=0):
                              'waiting_input', 'answer_recorded', 'operator_command',
                              'approval_requested', 'workspace_ready', 'workspace_preparing'):
             text = json.dumps(detail, ensure_ascii=False)
-        elif row['kind'] in ('failed', 'interrupted', 'cancelled', 'succeeded', 'reported_unverified', 'timed_out'):
+        elif row['kind'] in ('failed', 'interrupted', 'cancelled', 'succeeded', 'reported_unverified', 'timed_out', 'review_blocked', 'cleanup_unproven'):
             text = str(detail)
         else:
             text = row['kind']
@@ -96,7 +96,8 @@ def make_server(path, port=8787):
                 self.respond(200, Path(__file__).with_name('workbench.html').read_bytes(), html=True)
                 return
             if url.path == '/api/session':
-                self.respond(200, {'token': token, 'operator': 'Windows 本机操作员'})
+                import platform
+                self.respond(200, {'token': token, 'operator': platform.system() + ' 本机操作员'})
                 return
             # Private task data requires the token even for reads.
             if not hmac.compare_digest(self.headers.get('X-Workbench-Token', ''), token):

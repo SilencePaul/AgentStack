@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -34,6 +35,66 @@ class StoreTests(unittest.TestCase):
             s.enqueue_notice({'channel':'x'},'ok','notice')
             s.enqueue_notice({'channel':'x'},'ok','notice')
             self.assertEqual(2,len(s.outbox_pending()))
+            s.close()
+
+    def test_retry_terminal_mr_task_same_sha_keeps_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); (root/'repo').mkdir()
+            s=Store(root/'state.db'); s.add_project('p',root/'repo')
+            sha='a'*40
+            t=s.submit('p','review',source_key='gitlab-mr:x:2080:dev:1513:'+sha,
+                       reply_to={'channel_id':'c','root_id':'r','mr_iid':1513})
+            with s.transaction():
+                proj=dict(s.get(t['id'])['project'])
+                proj.update(review_only=True,mr_review=dict(iid=1513,head=sha,target='dev',merge_eligible=True))
+                s.db.execute('UPDATE tasks SET project=? WHERE id=?',(json.dumps(proj),t['id']))
+            s.finish(t['id'],'timed_out','total team execution timeout',[])
+            self.assertEqual(1,s.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
+            live=dict(state='opened',target_branch='dev',sha=sha,project_id=2080)
+            # Wrong SHA is rejected before any state change.
+            with self.assertRaises(ValueError):
+                s.retry(t['id'],'b'*40,live_mr=dict(live,sha='b'*40))
+            # A live head drift is rejected even when the stored SHA matches.
+            with self.assertRaises(ValueError):
+                s.retry(t['id'],sha,live_mr=dict(live,sha='b'*40))
+            retried=s.retry(t['id'],sha,live_mr=live)
+            self.assertEqual('queued',retried['status'])
+            self.assertIsNone(retried['continuation'])
+            self.assertIsNone(retried['summary'])
+            kinds=[r[0] for r in s.db.execute('SELECT kind FROM events WHERE task_id=?',(t['id'],))]
+            self.assertIn('retry_requested',kinds)
+            detail=json.loads(s.db.execute("SELECT detail FROM events WHERE task_id=? AND kind='retry_requested'",(t['id'],)).fetchone()[0])
+            self.assertEqual(sha,detail['sha'])
+            self.assertEqual('total team execution timeout',detail['previous']['summary'])
+            # Retry itself emits no new notice: the superseded attempt's unsent row
+            # is removed rather than flagged sent (it was never delivered), and a
+            # notice key names one outcome at one head, so nothing is replayed.
+            self.assertEqual(0,s.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0])
+            self.assertEqual([],s.outbox_pending())
+            self.assertIsNone(s.meta('project_paused:p'))
+            s.close()
+
+    def test_retry_rejects_non_terminal_succeeded_and_merged(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root=Path(tmp); (root/'repo').mkdir()
+            s=Store(root/'state.db'); s.add_project('p',root/'repo')
+            sha='c'*40
+            t=s.submit('p','review',source_key='gitlab-mr:x:2080:dev:1:'+sha)
+            with s.transaction():
+                proj=dict(s.get(t['id'])['project'])
+                proj.update(review_only=True,mr_review=dict(iid=1,head=sha,target='dev',merge_eligible=True))
+                s.db.execute('UPDATE tasks SET project=? WHERE id=?',(json.dumps(proj),t['id']))
+            live=dict(state='opened',target_branch='dev',sha=sha,project_id=2080)
+            with self.assertRaises(ValueError):
+                s.retry(t['id'])  # missing --sha is rejected
+            with self.assertRaises(ValueError):
+                s.retry(t['id'],sha,live_mr=live)  # queued is not a retryable terminal
+            s.finish(t['id'],'failed','boom',[])
+            s.set_meta('mrmerge.intents:gitlab-mr:x:2080:dev:1:'+sha,{'stage':'landed_verified'})
+            with self.assertRaises(ValueError):
+                s.retry(t['id'],sha,live_mr=live)
+            s.set_meta('mrmerge.intents:gitlab-mr:x:2080:dev:1:'+sha,{'stage':'blocked'})
+            self.assertEqual('queued',s.retry(t['id'],sha,live_mr=live)['status'])
             s.close()
 
     def test_overlap_rejected(self):

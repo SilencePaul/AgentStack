@@ -8,6 +8,20 @@ def page(*posts):
 def post(id, time, user='human', **kw):
     return dict(channel_id='c', id=id, create_at=time, user_id=user, message='/router status', **kw)
 class Tests(unittest.TestCase):
+    def test_malformed_mentions_do_not_create_tasks(self):
+        s=Store(':memory:'); self.addCleanup(s.close)
+        r=Mock(); c=Mock()
+        p=Poller(c,s,r,[{'channel_id':'c','project_id':'p','bot_username':'agent'}],['human'],'bot')
+        s.set_meta('mm.cursor:c', {'time':10,'ids':[]})
+        messages = ['@agent', '@agent: run it', '@agent2 run it', '@agent @someone run it']
+        posts=[]
+        for index, message in enumerate(messages):
+            item=post(str(index),11+index); item['message']=message; posts.append(item)
+        c.get.side_effect=[page(*posts),page()]
+        p.poll()
+        r.handle.assert_not_called()
+        self.assertEqual(s.outbox_pending(), [])
+
     def test_cursor_and_authorization(self):
         s=Store(':memory:'); r=Mock(); r.handle.return_value='ok'; c=Mock()
         p=Poller(c,s,r,['c'],['human'],'bot')
@@ -97,11 +111,11 @@ class Tests(unittest.TestCase):
             self.addCleanup(s.close)
             s.add_project('d365', root)
             c = Mock()
-            route = {'channel_id':'c','bot_username':'ag_liuym55','project_id':'d365'}
+            route = {'channel_id':'c','bot_username':'ag_user001','project_id':'d365'}
             poller = Poller(c, s, Router(s), [route], ['human'], 'bot')
             s.set_meta('mm.cursor:c', {'time':10,'ids':[]})
             query = post('q', 11, root_id='thread')
-            query['message'] = '@ag_liuym55 查一下这次的测试'
+            query['message'] = '@ag_user001 查一下这次的测试'
             c.get.side_effect = [page(query, post('old', 9))]
             poller.poll()
             task, = s.tasks()
@@ -109,6 +123,9 @@ class Tests(unittest.TestCase):
             self.assertEqual(s.outbox_pending(), [])
             s.finish(task['id'], 'succeeded', '18 tests passed')
             notice, = s.outbox_pending()
-            self.assertEqual(notice['reply_to']['root_id'], 'thread')
+            # Finish verdicts broadcast on the main timeline; only question
+            # routes bind to a thread root.
+            self.assertNotIn('root_id', notice['reply_to'])
+            self.assertEqual(notice['reply_to']['channel_id'], 'c')
             self.assertEqual(notice['reply_to']['mention_id'], 'human')
             self.assertIn('18 tests passed', notice['text'])

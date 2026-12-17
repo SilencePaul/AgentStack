@@ -101,7 +101,7 @@ class PlanningQueue:
 
     def flush_reports(self):
         count=0
-        terminal={'succeeded','reported_unverified','failed','timed_out','interrupted','cancelled'}
+        terminal={'succeeded','reported_unverified','failed','timed_out','interrupted','cancelled','review_blocked','cleanup_unproven'}
         with self.store.transaction():
             rows=self.store.db.execute("SELECT * FROM planning WHERE status='dispatched' AND reported=0").fetchall()
             for row in rows:
@@ -137,6 +137,15 @@ class NaturalRouter(Router):
 
     def handle(self,text,source_key=None,reply_to=None):
         stripped=text.strip()
+        if stripped.startswith('/maint '):
+            from .maintenance_runner import MaintenanceIntake
+            route=reply_to or {}
+            configs=getattr(self.store,'maintenance_routes',[])
+            matched=[c for c in configs if c['channel_id']==route.get('channel_id') and c['root_id']==route.get('root_id')]
+            if len(matched)!=1:raise ValueError('Dedicated registered maintenance thread required')
+            request=json.loads(stripped[len('/maint '):])
+            task=MaintenanceIntake(self.store,matched[0]).receive({'id':source_key,'user_id':route.get('source_user_id'),'channel_id':route.get('channel_id'),'root_id':route.get('root_id')},request)
+            return 'Maintenance task recorded: '+task['id']
         pieces=stripped.split(maxsplit=2)
         if len(pieces)>=2 and pieces[:2]==['/router','clarify']:
             rest = pieces[2].split(maxsplit=1) if len(pieces)==3 else []

@@ -8,6 +8,7 @@ import time
 import unittest
 from router.store import Store
 from router.service import Scheduler, Router
+from router.team import TeamWorker
 
 
 class ProcessTests(unittest.TestCase):
@@ -35,7 +36,7 @@ print(json.dumps({'type':'result','result':out}))
             db=root/'db';s=Store(db);s.add_project('p',str(repo),timeout=20,idle_timeout=5)
             route={'channel_id':'c','root_id':'thread','source_user_id':'u'}
             t=s.submit('p','Create proof\n```bridge-checks\n{"files":[{"path":"proof.txt","equals":"checked"}]}\n```',reply_to=route)
-            scheduler=Scheduler(s,[sys.executable,str(fake)],root/'runs')
+            scheduler=Scheduler(s,[sys.executable,str(fake)],root/'runs',worker_factory=TeamWorker)
             def until(status):
                 end=time.monotonic()+10
                 while time.monotonic()<end:
@@ -49,7 +50,7 @@ print(json.dumps({'type':'result','result':out}))
                 self.assertFalse((repo/'proof.txt').exists())
                 scheduler.shutdown();s.close();s=Store(db);self.assertEqual(s.recover(),0)
                 Router(s).handle('/router answer '+t['id']+' '+cp['question_id']+' confirmed',reply_to=route)
-                scheduler=Scheduler(s,[sys.executable,str(fake)],root/'runs');until('succeeded')
+                scheduler=Scheduler(s,[sys.executable,str(fake)],root/'runs',worker_factory=TeamWorker);until('succeeded')
                 self.assertEqual(s.get(t['id'])['attempt'],2)
                 results=list((root/'runs').glob('*/attempt-*/*/result.json'))
                 self.assertEqual(len(results),6)

@@ -48,11 +48,11 @@ def read_receipt(text):
     return data
 
 
-def workspace_stamp(root):
+def workspace_stamp(root, env=None):
     """Git HEAD, index/worktree diff and non-ignored untracked bytes; ignored files excluded."""
     root=Path(root).resolve()
     def git(*args,allow_unborn=False):
-        result=subprocess.run(['git','-C',str(root),*args],capture_output=True,timeout=20)
+        result=subprocess.run(['git','-C',str(root),*args],capture_output=True,timeout=20,env=env)
         if result.returncode:
             if allow_unborn:return b'UNBORN'
             raise ValueError('Cannot checkpoint workspace with Git')

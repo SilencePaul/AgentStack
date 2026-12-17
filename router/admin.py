@@ -8,6 +8,7 @@ import subprocess
 import uuid
 import copy
 
+from .model_policy import for_role
 from .profiles import load_profiles, ROLE_TOOLS, SLOTS
 
 SKILLS = {'agentstack-implement', 'agentstack-review', 'verify', 'debug'}
@@ -15,8 +16,8 @@ UNSET = object()
 
 
 class ConfigurationPlanner:
-    def __init__(self, command, runtime, model='Auto', cancel_event=None, skills=None):
-        self.command, self.runtime, self.model = command, Path(runtime), model
+    def __init__(self, command, runtime, model=None, cancel_event=None, skills=None):
+        self.command, self.runtime, self.model = command, Path(runtime), model or for_role('admin')
         self.cancel_event = cancel_event
         self.skills = sorted(skills if skills is not None else SKILLS)
 
@@ -202,7 +203,7 @@ class TeamAdmin:
                 if result.returncode:raise ValueError('Repository clone failed; check repository URL and machine Git credentials')
         with self.business.transaction():
             if expected_catalog and self.digest(self.catalog())!=expected_catalog:raise ValueError('团队配置已变化，请重新生成草案')
-            if not existing:self.business.add_project(spec['id'],path,model='Auto')
+            if not existing:self.business.add_project(spec['id'],path,model=for_role('development'))
             updated=self.business.update_project(spec['id'],rules=spec['rules'],agent_profiles=profiles)
             updated.update(repository=spec['repository'],config_revision=identifier)
             self.business.db.execute('UPDATE projects SET config=? WHERE id=?',(json.dumps(updated),spec['id']))
